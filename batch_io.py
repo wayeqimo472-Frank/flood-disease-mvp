@@ -221,6 +221,18 @@ def assess_csv(data: bytes) -> tuple[pd.DataFrame, pd.DataFrame]:
                     row.get("wind_speed_ms"), "wind_speed_ms", row_number, errors
                 ),
                 case_id=case_id,
+                lwd_proxy_wet_hours=_number(
+                    row.get("lwd_proxy_wet_hours"),
+                    "lwd_proxy_wet_hours",
+                    row_number,
+                    errors,
+                ),
+                sar_continuous_flood_days=_number(
+                    row.get("sar_continuous_flood_days"),
+                    "sar_continuous_flood_days",
+                    row_number,
+                    errors,
+                ),
             )
             if len(errors) > row_error_count:
                 continue

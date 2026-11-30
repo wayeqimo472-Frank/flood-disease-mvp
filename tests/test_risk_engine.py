@@ -485,6 +485,112 @@ class RiskEngineTests(unittest.TestCase):
                 drainage_delay_hours=0,
             )
 
+    def test_lwd_proxy_hours_assists_rust_suitability_when_rh_below_90(self) -> None:
+        without_lwd = assess(
+            self._complete_scenario(temperature_c=26, humidity_pct=82, lwd_proxy_wet_hours=None)
+        )
+        with_lwd = assess(
+            self._complete_scenario(temperature_c=26, humidity_pct=82, lwd_proxy_wet_hours=10.0)
+        )
+        self.assertEqual(without_lwd.environment_suitability, "partial")
+        self.assertEqual(with_lwd.environment_suitability, "favorable")
+        self.assertIn("R020", with_lwd.evidence_rule_ids)
+        self.assertTrue(any("气象代理LWD" in item for item in with_lwd.known_evidence))
+
+    def test_sar_continuous_flood_days_activates_e14_regional_classes(self) -> None:
+        result = assess(
+            self._complete_scenario(
+                flood_days=2,
+                waterlog_days=0,
+                sar_continuous_flood_days=5.5,
+            )
+        )
+        self.assertEqual(result.regional_flood_class, "severe_remote")
+        self.assertTrue({"P019", "P020", "P021"} <= set(result.evidence_parameter_ids))
+        self.assertTrue(any("独立SAR区域遥感分级" in item for item in result.known_evidence))
+
+    def test_stem_rot_leaf_spot_and_ear_rot_environment_models(self) -> None:
+        stem_rot = assess(
+            self._complete_scenario(
+                crop_stage="R3",
+                flood_days=4,
+                waterlog_days=0,
+                target_disease="stem_rot",
+                temperature_c=27,
+            )
+        )
+        self.assertEqual(stem_rot.environment_suitability, "optimal")
+        self.assertIn("R021", stem_rot.evidence_rule_ids)
+
+        leaf_spot = assess(
+            self._complete_scenario(
+                crop_stage="VT",
+                target_disease="leaf_spot",
+                temperature_c=30,
+                humidity_pct=86,
+            )
+        )
+        self.assertEqual(leaf_spot.environment_suitability, "favorable")
+        self.assertIn("R022", leaf_spot.evidence_rule_ids)
+
+        ear_rot_early = assess(
+            self._complete_scenario(
+                crop_stage="V6",
+                target_disease="ear_rot",
+                temperature_c=22,
+                humidity_pct=80,
+            )
+        )
+        ear_rot_r3 = assess(
+            self._complete_scenario(
+                crop_stage="R3",
+                target_disease="ear_rot",
+                temperature_c=22,
+                humidity_pct=80,
+            )
+        )
+        self.assertEqual(ear_rot_early.environment_suitability, "unfavorable")
+        self.assertEqual(ear_rot_r3.environment_suitability, "favorable")
+        self.assertIn("R023", ear_rot_r3.evidence_rule_ids)
+
+    def test_field_triage_fungal_tiered_diagnosis_gate(self) -> None:
+        rust_triage = assess(
+            self._complete_scenario(
+                crop_stage="R3",
+                target_disease="southern_rust",
+                symptom_status="sparse",
+                diagnosis_status="field_triage_fungal",
+                temperature_c=27,
+                humidity_pct=92,
+                wind_speed_ms=2.0,
+            )
+        )
+        self.assertEqual(rust_triage.windows[2].status, "triage_passed")
+        self.assertEqual(rust_triage.windows[3].status, "provisional_emergency_open")
+        self.assertIn("R015", rust_triage.evidence_rule_ids)
+
+        stem_triage = assess(
+            self._complete_scenario(
+                crop_stage="R3",
+                target_disease="stem_rot",
+                symptom_status="obvious",
+                diagnosis_status="field_triage_fungal",
+            )
+        )
+        self.assertEqual(stem_triage.windows[2].status, "triage_insufficient_complex")
+        self.assertEqual(stem_triage.windows[3].status, "diagnosis_only")
+
+        no_symptom_triage = assess(
+            self._complete_scenario(
+                crop_stage="R3",
+                target_disease="southern_rust",
+                symptom_status="none",
+                diagnosis_status="field_triage_fungal",
+            )
+        )
+        self.assertEqual(no_symptom_triage.windows[2].status, "required")
+        self.assertNotEqual(no_symptom_triage.windows[3].status, "provisional_emergency_open")
+
 
 if __name__ == "__main__":
     unittest.main()

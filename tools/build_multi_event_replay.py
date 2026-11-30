@@ -29,7 +29,11 @@ import requests
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIR))
 
-from data_integration import parse_geojson_geometries, parse_sar_metrics_csv  # noqa: E402
+from data_integration import (  # noqa: E402
+    derive_sar_exposure_state,
+    parse_geojson_geometries,
+    parse_sar_metrics_csv,
+)
 from lwd_calibration import (  # noqa: E402
     build_lwd_features,
     predict_dpd_physical,
@@ -433,29 +437,19 @@ def _build_weather(spec: EventSpec) -> pd.DataFrame:
 
 def _build_xunxian_timeline(weather_df: pd.DataFrame, sar_df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
     sub = weather_df[(weather_df["date"] >= XUNXIAN_SPEC.replay_start) & (weather_df["date"] <= XUNXIAN_SPEC.replay_end)]
+    xiaohe_s_df = sar_df[sar_df["field_id"] == "XUNXIAN_XIAOHE_S"].copy()
     rows: list[dict[str, Any]] = []
     for _, wrow in sub.iterrows():
         dt = wrow["date"]
-        days_since_flood = (pd.Timestamp(dt) - pd.Timestamp("2021-07-20")).days + 1
         stage = "VT" if dt < "2021-08-05" else "R3"
-        if dt <= "2021-08-24":
-            flood_days = float(min(max(days_since_flood, 1), 30))
-            standing = True
-            waterlog_days = 0.0
-            delay_hours = float(min(flood_days * 24.0, 720.0))
-        else:
-            # Long-duration detention basin residual saturation / slow recession branch
-            flood_days = 30.0
-            standing = dt <= "2021-09-13"
-            waterlog_days = float(min((pd.Timestamp(dt) - pd.Timestamp("2021-08-24")).days, 20))
-            delay_hours = 720.0
+        exposure = derive_sar_exposure_state(dt, xiaohe_s_df, XUNXIAN_SPEC.flood_start_date)
 
         scenario = FieldScenario(
             crop_stage=stage,
-            flood_days=flood_days,
-            waterlog_days=waterlog_days,
-            drainage_delay_hours=delay_hours,
-            standing_water=standing,
+            flood_days=float(exposure["flood_days"]),
+            waterlog_days=float(exposure["waterlog_days"]),
+            drainage_delay_hours=float(exposure["drainage_delay_hours"]),
+            standing_water=bool(exposure["standing_water"]),
             target_disease="stem_rot",
             symptom_status="none",
             diagnosis_status="not_assessed",
@@ -466,6 +460,8 @@ def _build_xunxian_timeline(weather_df: pd.DataFrame, sar_df: pd.DataFrame) -> t
             humidity_pct=float(wrow["mean_rh_pct"]),
             wind_speed_ms=float(wrow["est_wind_2m_ms"]),
             case_id="henan_maize_2026",
+            lwd_proxy_wet_hours=float(wrow["dpd_physical_wet_hours"]),
+            sar_continuous_flood_days=float(exposure["sar_continuous_flood_days"]),
         )
         assessment = assess(scenario)
         win_map = {w.window: w.status for w in assessment.windows}
@@ -481,6 +477,8 @@ def _build_xunxian_timeline(weather_df: pd.DataFrame, sar_df: pd.DataFrame) -> t
                 "gleason_wet_hours": int(wrow["gleason_wet_hours"]),
                 "dpd_physical_wet_hours": int(wrow["dpd_physical_wet_hours"]),
                 "logistic_lwd_wet_hours": int(wrow["logistic_lwd_wet_hours"]),
+                "sar_continuous_flood_days": float(exposure["sar_continuous_flood_days"]),
+                "regional_flood_class": assessment.regional_flood_class,
                 "risk_label": assessment.risk_label,
                 "environment_suitability": assessment.environment_suitability,
                 "drainage_status": win_map.get("排水窗口", ""),
@@ -488,7 +486,7 @@ def _build_xunxian_timeline(weather_df: pd.DataFrame, sar_df: pd.DataFrame) -> t
                 "diagnosis_status_win": win_map.get("诊断窗口", ""),
                 "control_status": win_map.get("病害防治窗口", ""),
                 "official_milestone": XUNXIAN_SPEC.milestones.get(dt, ""),
-                "replay_assumption_tag": "retrospective_detention_stem_rot_branch_capped_30d",
+                "replay_assumption_tag": "sar_and_lwd_coupled_detention_stem_rot_replay",
             }
         )
 
@@ -531,33 +529,26 @@ def _build_xunxian_timeline(weather_df: pd.DataFrame, sar_df: pd.DataFrame) -> t
 
 def _build_zhuozhou_timeline(weather_df: pd.DataFrame, sar_df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
     sub = weather_df[(weather_df["date"] >= ZHUOZHOU_SPEC.replay_start) & (weather_df["date"] <= ZHUOZHOU_SPEC.replay_end)]
+    best_grid = (
+        sar_df[sar_df["event_date"] == "2023-08-05"]
+        .sort_values("flooded_area_pct", ascending=False)
+        .iloc[0]
+    )
+    best_id = str(best_grid["field_id"])
+    best_sar_df = sar_df[sar_df["field_id"] == best_id].copy()
     rows: list[dict[str, Any]] = []
     for _, wrow in sub.iterrows():
         dt = wrow["date"]
         stage = "VT" if dt < "2023-08-12" else "R3"
-        if dt <= "2023-08-05":
-            flood_days = float(min((pd.Timestamp(dt) - pd.Timestamp("2023-07-29")).days + 1, 7))
-            standing = True
-            waterlog_days = 0.0
-            delay_hours = float(flood_days * 24.0)
-        elif dt <= "2023-08-09":
-            flood_days = 5.0
-            standing = dt < "2023-08-09"
-            waterlog_days = float((pd.Timestamp(dt) - pd.Timestamp("2023-08-05")).days)
-            delay_hours = 96.0
-        else:
-            flood_days = 5.0
-            standing = False
-            waterlog_days = 6.0 if dt <= "2023-08-20" else 3.0
-            delay_hours = 96.0
+        exposure = derive_sar_exposure_state(dt, best_sar_df, ZHUOZHOU_SPEC.flood_start_date)
 
         pressure = "high" if dt >= "2023-08-17" else "moderate"
         scenario = FieldScenario(
             crop_stage=stage,
-            flood_days=flood_days,
-            waterlog_days=waterlog_days,
-            drainage_delay_hours=delay_hours,
-            standing_water=standing,
+            flood_days=float(exposure["flood_days"]),
+            waterlog_days=float(exposure["waterlog_days"]),
+            drainage_delay_hours=float(exposure["drainage_delay_hours"]),
+            standing_water=bool(exposure["standing_water"]),
             target_disease="southern_rust",
             symptom_status="none",
             diagnosis_status="not_assessed",
@@ -568,6 +559,8 @@ def _build_zhuozhou_timeline(weather_df: pd.DataFrame, sar_df: pd.DataFrame) -> 
             humidity_pct=float(wrow["mean_rh_pct"]),
             wind_speed_ms=float(wrow["est_wind_2m_ms"]),
             case_id="henan_maize_2026",
+            lwd_proxy_wet_hours=float(wrow["dpd_physical_wet_hours"]),
+            sar_continuous_flood_days=float(exposure["sar_continuous_flood_days"]),
         )
         assessment = assess(scenario)
         win_map = {w.window: w.status for w in assessment.windows}
@@ -583,6 +576,8 @@ def _build_zhuozhou_timeline(weather_df: pd.DataFrame, sar_df: pd.DataFrame) -> 
                 "gleason_wet_hours": int(wrow["gleason_wet_hours"]),
                 "dpd_physical_wet_hours": int(wrow["dpd_physical_wet_hours"]),
                 "logistic_lwd_wet_hours": int(wrow["logistic_lwd_wet_hours"]),
+                "sar_continuous_flood_days": float(exposure["sar_continuous_flood_days"]),
+                "regional_flood_class": assessment.regional_flood_class,
                 "risk_label": assessment.risk_label,
                 "environment_suitability": assessment.environment_suitability,
                 "drainage_status": win_map.get("排水窗口", ""),
@@ -590,21 +585,14 @@ def _build_zhuozhou_timeline(weather_df: pd.DataFrame, sar_df: pd.DataFrame) -> 
                 "diagnosis_status_win": win_map.get("诊断窗口", ""),
                 "control_status": win_map.get("病害防治窗口", ""),
                 "official_milestone": ZHUOZHOU_SPEC.milestones.get(dt, ""),
-                "replay_assumption_tag": "retrospective_flash_diversion_preventive_rust_unknown_occurrence",
+                "replay_assumption_tag": "sar_and_lwd_coupled_flash_diversion_replay",
             }
         )
 
     tdf = pd.DataFrame(rows)
     tdf.to_csv(OUT_DIR / "zhuozhou_2023_replay_timeline.csv", index=False, encoding="utf-8-sig")
 
-    langouwa = sar_df[sar_df["field_id"] == "ZHUOZHOU_LANGOUWA_SW"].set_index("event_date")
-    best_grid = (
-        sar_df[sar_df["event_date"] == "2023-08-05"]
-        .sort_values("flooded_area_pct", ascending=False)
-        .iloc[0]
-    )
-    best_id = str(best_grid["field_id"])
-    best_series = sar_df[sar_df["field_id"] == best_id].set_index("event_date")
+    best_series = best_sar_df.set_index("event_date")
     ctrl = sar_df[sar_df["field_id"] == "ZHUOZHOU_CTRL_NW"].set_index("event_date")
     storm_df = weather_df[(weather_df["date"] >= "2023-07-29") & (weather_df["date"] <= "2023-08-02")]
     summary = {
@@ -711,18 +699,21 @@ def build_three_event_comparison(
 
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    reuse_sar = "--reuse-sar" in sys.argv
+    offline = "--offline" in sys.argv
+    reuse_sar = offline or ("--reuse-sar" in sys.argv)
 
     _write_geojson(XUNXIAN_SPEC)
     x_sar_path = OUT_DIR / f"{XUNXIAN_SPEC.slug}_sar_flood_metrics.csv"
+    x_weather_path = OUT_DIR / f"{XUNXIAN_SPEC.slug}_weather_daily.csv"
     x_sar = pd.read_csv(x_sar_path) if (reuse_sar and x_sar_path.is_file()) else _build_sar(XUNXIAN_SPEC)
-    x_weather = _build_weather(XUNXIAN_SPEC)
+    x_weather = pd.read_csv(x_weather_path) if (offline and x_weather_path.is_file()) else _build_weather(XUNXIAN_SPEC)
     _, x_summary = _build_xunxian_timeline(x_weather, x_sar)
 
     _write_geojson(ZHUOZHOU_SPEC)
     z_sar_path = OUT_DIR / f"{ZHUOZHOU_SPEC.slug}_sar_flood_metrics.csv"
+    z_weather_path = OUT_DIR / f"{ZHUOZHOU_SPEC.slug}_weather_daily.csv"
     z_sar = pd.read_csv(z_sar_path) if (reuse_sar and z_sar_path.is_file()) else _build_sar(ZHUOZHOU_SPEC)
-    z_weather = _build_weather(ZHUOZHOU_SPEC)
+    z_weather = pd.read_csv(z_weather_path) if (offline and z_weather_path.is_file()) else _build_weather(ZHUOZHOU_SPEC)
     _, z_summary = _build_zhuozhou_timeline(z_weather, z_sar)
 
     comp = build_three_event_comparison(x_summary, z_summary)

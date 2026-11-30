@@ -24,6 +24,6 @@
   "mean_daily_rh90_hours": 6.28,
   "mean_daily_dpd_physical_hours": 18.46,
   "mean_daily_logistic_lwd_hours": 18.33,
-  "favorable_or_optimal_days": 4,
+  "favorable_or_optimal_days": 48,
   "boundary": "Retrospective replay uses 12-day revisit Sentinel-1A RTC sample plain grids, gridded meteorological reanalysis, and European-calibrated LWD proxy hours. It verifies pipeline coupling and timeline alignment, not parcel-level yield loss or causal infection."
 }

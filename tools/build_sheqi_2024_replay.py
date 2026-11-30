@@ -28,7 +28,11 @@ import requests
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIR))
 
-from data_integration import parse_geojson_geometries, parse_sar_metrics_csv  # noqa: E402
+from data_integration import (  # noqa: E402
+    derive_sar_exposure_state,
+    parse_geojson_geometries,
+    parse_sar_metrics_csv,
+)
 from lwd_calibration import (  # noqa: E402
     build_lwd_features,
     predict_dpd_physical,
@@ -343,7 +347,8 @@ def build_replay_timeline(
     weather_df: pd.DataFrame,
     sar_df: pd.DataFrame,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    flooded_peak_row = sar_df[sar_df["field_id"] == "SHEQI_PLAIN_01"].set_index("event_date")
+    plain_01_sar = sar_df[sar_df["field_id"] == "SHEQI_PLAIN_01"].copy()
+    flooded_peak_row = plain_01_sar.set_index("event_date")
     peak_pct_0716 = float(flooded_peak_row.loc["2024-07-16", "flooded_area_pct"])
     rec_pct_0728 = float(flooded_peak_row.loc["2024-07-28", "flooded_area_pct"])
 
@@ -351,24 +356,8 @@ def build_replay_timeline(
     replay_rows: list[dict[str, Any]] = []
     for _, wrow in window_df.iterrows():
         dt = wrow["date"]
-        # Retrospective replay boundary assumptions (transparently logged)
         stage = "VT" if dt < "2024-08-01" else "R3"
-        if dt < "2024-07-16":
-            flood_days = float((pd.Timestamp(dt) - pd.Timestamp("2024-07-14")).days + 1)
-            standing = True
-            waterlog_days = 0.0
-            delay_hours = 24.0 * flood_days
-        elif dt < "2024-07-28":
-            # SAR showed inundation on 07-16 and recession on 07-28 (12d revisit uncertainty)
-            flood_days = 3.0
-            standing = dt <= "2024-07-18"
-            waterlog_days = float(min((pd.Timestamp(dt) - pd.Timestamp("2024-07-16")).days, 10))
-            delay_hours = 72.0
-        else:
-            flood_days = 3.0
-            standing = False
-            waterlog_days = 10.0 if dt <= "2024-08-05" else 5.0
-            delay_hours = 72.0
+        exposure = derive_sar_exposure_state(dt, plain_01_sar, "2024-07-14")
 
         # Before 2024-08-27 municipal survey, field diagnosis is unconfirmed
         if dt < "2024-08-27":
@@ -382,10 +371,10 @@ def build_replay_timeline(
 
         scenario = FieldScenario(
             crop_stage=stage,
-            flood_days=flood_days,
-            waterlog_days=waterlog_days,
-            drainage_delay_hours=delay_hours,
-            standing_water=standing,
+            flood_days=float(exposure["flood_days"]),
+            waterlog_days=float(exposure["waterlog_days"]),
+            drainage_delay_hours=float(exposure["drainage_delay_hours"]),
+            standing_water=bool(exposure["standing_water"]),
             target_disease="southern_rust",
             symptom_status=symptom,
             diagnosis_status=diagnosis,
@@ -396,6 +385,8 @@ def build_replay_timeline(
             humidity_pct=float(wrow["mean_rh_pct"]),
             wind_speed_ms=float(wrow["est_wind_2m_ms"]),
             case_id="henan_maize_2026",
+            lwd_proxy_wet_hours=float(wrow["dpd_physical_wet_hours"]),
+            sar_continuous_flood_days=float(exposure["sar_continuous_flood_days"]),
         )
         assessment = assess(scenario)
         win_map = {w.window: w.status for w in assessment.windows}
@@ -410,6 +401,8 @@ def build_replay_timeline(
                 "rh90_wet_hours": int(wrow["rh90_wet_hours"]),
                 "dpd_physical_wet_hours": int(wrow["dpd_physical_wet_hours"]),
                 "logistic_lwd_wet_hours": int(wrow["logistic_lwd_wet_hours"]),
+                "sar_continuous_flood_days": float(exposure["sar_continuous_flood_days"]),
+                "regional_flood_class": assessment.regional_flood_class,
                 "risk_label": assessment.risk_label,
                 "environment_suitability": assessment.environment_suitability,
                 "drainage_status": win_map.get("排水窗口", ""),
@@ -417,7 +410,7 @@ def build_replay_timeline(
                 "diagnosis_status_win": win_map.get("诊断窗口", ""),
                 "control_status": win_map.get("病害防治窗口", ""),
                 "official_milestone": OFFICIAL_MILESTONES.get(dt, ""),
-                "replay_assumption_tag": "retrospective_replay_assumption",
+                "replay_assumption_tag": "sar_and_lwd_coupled_replay",
             }
         )
 
@@ -486,11 +479,16 @@ def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     build_sample_geojson()
     sar_path = OUT_DIR / "sheqi_2024_sar_flood_metrics.csv"
-    if "--reuse-sar" in sys.argv and sar_path.is_file():
+    weather_path = OUT_DIR / "sheqi_2024_weather_daily.csv"
+    offline = "--offline" in sys.argv
+    if (offline or "--reuse-sar" in sys.argv) and sar_path.is_file():
         sar_df = pd.read_csv(sar_path)
     else:
         sar_df = build_sar_metrics()
-    weather_df = build_weather_and_lwd()
+    if offline and weather_path.is_file():
+        weather_df = pd.read_csv(weather_path)
+    else:
+        weather_df = build_weather_and_lwd()
     _, summary = build_replay_timeline(weather_df, sar_df)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 

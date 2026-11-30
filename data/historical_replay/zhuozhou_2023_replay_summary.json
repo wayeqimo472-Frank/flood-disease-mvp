@@ -25,6 +25,6 @@
   "mean_daily_gleason_hours": 9.77,
   "mean_daily_dpd_physical_hours": 18.03,
   "mean_daily_logistic_lwd_hours": 17.74,
-  "dominant_risk_label": "中",
+  "dominant_risk_label": "高—很高",
   "boundary": "Zhuozhou F048 documents preventive UAV rust spraying without confirmed disease incidence; replay keeps diagnosis_status=not_assessed."
 }

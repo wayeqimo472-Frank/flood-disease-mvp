@@ -36,6 +36,7 @@ ALLOWED_PRESSURE = {"low", "moderate", "high", "unknown"}
 ALLOWED_DIAGNOSIS = {
     "not_assessed",
     "suspected",
+    "field_triage_fungal",
     "confirmed_fungal",
     "confirmed_nonfungal",
 }
@@ -59,6 +60,8 @@ class FieldScenario:
     humidity_pct: float | None = None
     wind_speed_ms: float | None = None
     case_id: str = DEFAULT_CASE_ID
+    lwd_proxy_wet_hours: float | None = None
+    sar_continuous_flood_days: float | None = None
 
     def __post_init__(self) -> None:
         pack = get_case_pack(self.case_id)
@@ -91,6 +94,10 @@ class FieldScenario:
             raise ValueError("temperature_c must be between -20 and 60")
         if self.wind_speed_ms is not None and self.wind_speed_ms < 0:
             raise ValueError("wind_speed_ms must be non-negative")
+        if self.lwd_proxy_wet_hours is not None and not 0 <= self.lwd_proxy_wet_hours <= 24:
+            raise ValueError("lwd_proxy_wet_hours must be between 0 and 24")
+        if self.sar_continuous_flood_days is not None and self.sar_continuous_flood_days < 0:
+            raise ValueError("sar_continuous_flood_days must be non-negative")
 
 
 @dataclass(frozen=True)
@@ -376,6 +383,8 @@ def _field_evidence_status(scenario: FieldScenario) -> str:
         return "已确认真菌性病害"
     if scenario.diagnosis_status == "confirmed_nonfungal":
         return "已排除真菌性病害"
+    if scenario.diagnosis_status == "field_triage_fungal":
+        return "农技典型特征初判（待留样复核）"
     if scenario.symptom_status == "obvious":
         return "症状明显，尚未确诊"
     if scenario.symptom_status == "sparse":
@@ -387,17 +396,58 @@ def _field_evidence_status(scenario: FieldScenario) -> str:
     return "尚未发现症状"
 
 
+def _regional_flood_class(
+    sar_days: float | None,
+    priors: dict[str, dict[str, str]],
+    uses: list[ParameterUse],
+    pack: CasePack,
+    risk_model: str,
+) -> str:
+    sar_params = pack.config.get("regional_sar_parameters")
+    if risk_model == "monitoring_only" or sar_days is None or not sar_params:
+        return "not_available"
+    moderate_days = _time_value(
+        priors,
+        sar_params["moderate"],
+        uses,
+        detail="独立SAR区域像元3天中度受淹分级",
+    )
+    severe_days = _time_value(
+        priors,
+        sar_params["severe"],
+        uses,
+        detail="独立SAR区域像元5天重度受淹分级",
+    )
+    no_harvest_days = _time_value(
+        priors,
+        sar_params["no_harvest"],
+        uses,
+        detail="独立SAR区域像元7天绝收高危分级",
+    )
+    if sar_days >= no_harvest_days:
+        return "no_harvest_remote"
+    if sar_days >= severe_days:
+        return "severe_remote"
+    if sar_days >= moderate_days:
+        return "moderate_remote"
+    return "below_moderate_remote"
+
+
 def _known_and_unknown_evidence(
     scenario: FieldScenario,
     surface_water_status: str,
     waterlogging_status: str,
     suitability: str,
+    regional_flood_class: str,
+    lwd_assisted: bool,
     pack: CasePack,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     environment_disease_code = pack.config["environment_disease_code"]
     environment_disease_label = pack.config["diseases"][
         environment_disease_code
     ]["short_label"]
+    target_cfg = pack.config["diseases"].get(scenario.target_disease or "", {})
+    target_label = target_cfg.get("short_label", environment_disease_label)
     known = [
         surface_water_status,
         waterlogging_status,
@@ -407,16 +457,23 @@ def _known_and_unknown_evidence(
         known.append(
             f"从淹水开始到排水的用户输入为{scenario.drainage_delay_hours:g}小时"
         )
+    if regional_flood_class != "not_available":
+        flood_label = pack.config["labels"]["flood_class"].get(
+            regional_flood_class, regional_flood_class
+        )
+        known.append(f"独立SAR区域遥感分级：{flood_label}（不替代田块实测水深）")
     if suitability == "not_applicable":
         known.append(f"已排除真菌性病害，不评价{environment_disease_label}环境适宜度")
     elif suitability == "insufficient_data":
-        known.append(f"温度或湿度缺失，未判断{environment_disease_label}环境适宜度")
-    elif scenario.target_disease == environment_disease_code:
-        known.append(
-            f"{environment_disease_label}环境适宜度：{ENVIRONMENT_TEXT[suitability]}"
-        )
-    else:
+        known.append(f"温度或湿度缺失，未判断{target_label}环境适宜度")
+    elif suitability == "not_modeled":
         known.append("所选病害尚未建立定量环境适宜度模型")
+    else:
+        known.append(f"{target_label}环境适宜度：{ENVIRONMENT_TEXT[suitability]}")
+    if lwd_assisted and scenario.lwd_proxy_wet_hours is not None:
+        known.append(
+            f"已接入气象代理LWD湿润时长（{scenario.lwd_proxy_wet_hours:g}小时/日≥8小时），补偿RH<90%对冠层湿润的漏报"
+        )
     if scenario.pre_flood_baseline != "unknown":
         known.append(f"洪涝前病情基线：{BASELINE_TEXT[scenario.pre_flood_baseline]}")
     if scenario.diagnosis_status == "confirmed_nonfungal":
@@ -424,13 +481,19 @@ def _known_and_unknown_evidence(
 
     unknown = [
         "不能据此判断病害发生概率、精确减产率或经济收益",
-        "缺少LWD叶面湿润时间，不能用站点湿度代替冠层侵染时长",
+        (
+            "已接入气象代理LWD湿润时长（非冠层传感器实测），仍不能据此直接折算精确侵染概率"
+            if scenario.lwd_proxy_wet_hours is not None
+            else "缺少LWD叶面湿润时间，不能用站点湿度代替冠层侵染时长"
+        ),
     ]
     if scenario.pre_flood_baseline == "unknown":
         unknown.append("缺少洪涝前田块病情基线，无法判断本次涝后病情增量")
     if scenario.target_disease != environment_disease_code:
-        unknown.append("所选病种没有本地定量环境模型，不能输出数值病害风险")
-    if scenario.symptom_status != "none" and scenario.diagnosis_status not in {
+        unknown.append("非南方锈病仅作机理或暖湿环境筛查，不输出本地定量发病阈值")
+    if scenario.diagnosis_status == "field_triage_fungal":
+        unknown.append("农技典型特征初判未替代实验室确诊，应急施药后仍须留存病叶复核")
+    elif scenario.symptom_status != "none" and scenario.diagnosis_status not in {
         "confirmed_fungal",
         "confirmed_nonfungal",
     }:
@@ -448,9 +511,12 @@ def _rust_environment_suitability(
     humidity_pct: float | None,
     rules: dict[str, dict[str, str]],
     rule_ids: dict[str, str],
-) -> str:
-    if temperature_c is None or humidity_pct is None:
-        return "insufficient_data"
+    *,
+    lwd_proxy_wet_hours: float | None = None,
+    lwd_trigger_hours: float | None = None,
+) -> tuple[str, bool]:
+    if temperature_c is None or (humidity_pct is None and lwd_proxy_wet_hours is None):
+        return "insufficient_data", False
     temp_low = float(rules[rule_ids["temperature_range"]]["value_low"])
     temp_high = float(rules[rule_ids["temperature_range"]]["value_high"])
     optimal_low = float(rules[rule_ids["optimal_temperature"]]["value_low"])
@@ -458,33 +524,172 @@ def _rust_environment_suitability(
     humidity_threshold = float(rules[rule_ids["humidity_threshold"]]["value_low"])
 
     in_possible_range = temp_low <= temperature_c <= temp_high
-    humid_enough = humidity_pct >= humidity_threshold
+    humid_enough = humidity_pct is not None and humidity_pct >= humidity_threshold
     if optimal_low <= temperature_c <= optimal_high and humid_enough:
-        return "optimal"
+        return "optimal", False
     if in_possible_range and humid_enough:
-        return "favorable"
+        return "favorable", False
+    if (
+        in_possible_range
+        and not humid_enough
+        and lwd_proxy_wet_hours is not None
+        and lwd_trigger_hours is not None
+        and lwd_proxy_wet_hours >= lwd_trigger_hours
+    ):
+        return "favorable", True
     if in_possible_range or humid_enough:
-        return "partial"
-    return "unfavorable"
+        return "partial", False
+    return "unfavorable", False
+
+
+def _disease_environment_suitability(
+    scenario: FieldScenario,
+    rules: dict[str, dict[str, str]],
+    pack: CasePack,
+    risk_model: str,
+) -> tuple[str, bool, tuple[str, ...]]:
+    if scenario.diagnosis_status == "confirmed_nonfungal":
+        return "not_applicable", False, ()
+    if risk_model == "monitoring_only":
+        return "not_modeled", False, ()
+
+    target_disease = scenario.target_disease or ""
+    target_cfg = pack.config["diseases"].get(target_disease, {})
+    env_model = target_cfg.get("environment_model", "none")
+    rule_id = target_cfg.get("rule_id")
+
+    if env_model == "temperature_humidity":
+        lwd_rule_id = pack.config.get("lwd_proxy_rule_id")
+        lwd_trigger = (
+            float(rules[lwd_rule_id]["value_low"])
+            if lwd_rule_id and lwd_rule_id in rules
+            else None
+        )
+        suitability, lwd_assisted = _rust_environment_suitability(
+            scenario.temperature_c,
+            scenario.humidity_pct,
+            rules,
+            pack.config["environment_rules"],
+            lwd_proxy_wet_hours=scenario.lwd_proxy_wet_hours,
+            lwd_trigger_hours=lwd_trigger,
+        )
+        extra = (lwd_rule_id,) if (lwd_assisted and lwd_rule_id) else ()
+        return suitability, lwd_assisted, extra
+
+    if env_model == "waterlogging_root_stress":
+        if scenario.flood_days is None and scenario.waterlog_days is None:
+            return "insufficient_data", False, ()
+        f_days = scenario.flood_days or 0.0
+        w_days = scenario.waterlog_days or 0.0
+        if f_days == 0 and w_days == 0:
+            return "unfavorable", False, ()
+        flood_anchor = float(rules[rule_id]["value_low"]) if rule_id and rule_id in rules else 3.0
+        waterlog_anchor = float(rules[rule_id]["value_high"]) if rule_id and rule_id in rules else 5.0
+        extra = (rule_id,) if rule_id else ()
+        if f_days >= flood_anchor or w_days >= waterlog_anchor:
+            if scenario.crop_stage in {"VT", "R3"}:
+                if scenario.temperature_c is not None and scenario.temperature_c >= 25.0:
+                    return "optimal", False, extra
+                return "favorable", False, extra
+            return "partial", False, extra
+        return "partial", False, extra
+
+    if env_model == "warm_humid_reference":
+        if scenario.temperature_c is None or (
+            scenario.humidity_pct is None and scenario.lwd_proxy_wet_hours is None
+        ):
+            return "insufficient_data", False, ()
+        temp_low = float(rules[rule_id]["value_low"]) if rule_id and rule_id in rules else 25.0
+        temp_opt_low = 28.0
+        temp_opt_high = float(rules[rule_id]["value_central"]) + 2.0 if rule_id and rule_id in rules else 32.0
+        temp_high = float(rules[rule_id]["value_high"]) if rule_id and rule_id in rules else 35.0
+        temp_ok = temp_low <= scenario.temperature_c <= temp_high
+        temp_opt = temp_opt_low <= scenario.temperature_c <= temp_opt_high
+        lwd_rule_id = pack.config.get("lwd_proxy_rule_id")
+        lwd_trigger = (
+            float(rules[lwd_rule_id]["value_low"])
+            if lwd_rule_id and lwd_rule_id in rules
+            else 8.0
+        )
+        rh_ok = scenario.humidity_pct is not None and scenario.humidity_pct >= 85.0
+        lwd_ok = (
+            scenario.lwd_proxy_wet_hours is not None
+            and scenario.lwd_proxy_wet_hours >= lwd_trigger
+        )
+        lwd_assisted = bool(temp_ok and not rh_ok and lwd_ok)
+        wet_ok = rh_ok or lwd_ok
+        wet_opt = scenario.humidity_pct is not None and scenario.humidity_pct >= 90.0
+        extra_list = [rid for rid in (rule_id, lwd_rule_id if lwd_assisted else None) if rid]
+        if temp_opt and wet_opt:
+            return "optimal", lwd_assisted, tuple(extra_list)
+        if temp_ok and wet_ok:
+            return "favorable", lwd_assisted, tuple(extra_list)
+        if temp_ok or wet_ok:
+            return "partial", False, tuple(extra_list)
+        return "unfavorable", False, tuple(extra_list)
+
+    if env_model == "grain_fill_warm_humid":
+        if scenario.crop_stage in {"V3", "V6", "VT"}:
+            extra = (rule_id,) if rule_id else ()
+            return "unfavorable", False, extra
+        if scenario.crop_stage is None or scenario.temperature_c is None or scenario.humidity_pct is None:
+            return "insufficient_data", False, ()
+        temp_low = float(rules[rule_id]["value_low"]) if rule_id and rule_id in rules else 15.0
+        temp_high = float(rules[rule_id]["value_high"]) if rule_id and rule_id in rules else 28.0
+        temp_ok = temp_low <= scenario.temperature_c <= temp_high
+        rh_ok = scenario.humidity_pct >= 75.0
+        extra = (rule_id,) if rule_id else ()
+        if temp_ok and rh_ok:
+            return "favorable", False, extra
+        if temp_ok or rh_ok:
+            return "partial", False, extra
+        return "unfavorable", False, extra
+
+    return "not_modeled", False, ()
+
+
+DEFAULT_ESCALATION_WEIGHTS = {
+    "disease_pressure_high": 1,
+    "baseline_established": 2,
+    "baseline_sporadic": 1,
+    "symptom_sparse": 1,
+    "symptom_obvious": 2,
+    "environment_optimal": 2,
+    "environment_favorable": 1,
+}
 
 
 def _pressure_points(
     scenario: FieldScenario,
     suitability: str,
     pack: CasePack,
+    weights_override: dict[str, int] | None = None,
 ) -> int:
     if scenario.diagnosis_status == "confirmed_nonfungal":
         return 0
 
+    policy = pack.config.get("escalation_policy", {})
+    weights = {**DEFAULT_ESCALATION_WEIGHTS, **policy.get("weights", {})}
+    if weights_override:
+        weights.update(weights_override)
+
     points = 0
-    points += scenario.disease_pressure == "high"
-    points += 2 if scenario.pre_flood_baseline == "established" else 0
-    points += 1 if scenario.pre_flood_baseline == "sporadic" else 0
-    points += scenario.symptom_status == "sparse"
-    points += 2 if scenario.symptom_status == "obvious" else 0
-    if scenario.target_disease == pack.config["environment_disease_code"]:
-        points += 2 if suitability == "optimal" else 0
-        points += 1 if suitability == "favorable" else 0
+    if scenario.disease_pressure == "high":
+        points += int(weights["disease_pressure_high"])
+    if scenario.pre_flood_baseline == "established":
+        points += int(weights["baseline_established"])
+    elif scenario.pre_flood_baseline == "sporadic":
+        points += int(weights["baseline_sporadic"])
+    if scenario.symptom_status == "sparse":
+        points += int(weights["symptom_sparse"])
+    elif scenario.symptom_status == "obvious":
+        points += int(weights["symptom_obvious"])
+    target_cfg = pack.config["diseases"].get(scenario.target_disease or "", {})
+    if target_cfg.get("environment_model", "none") != "none":
+        if suitability == "optimal":
+            points += int(weights["environment_optimal"])
+        elif suitability == "favorable":
+            points += int(weights["environment_favorable"])
     return points
 
 
@@ -604,7 +809,7 @@ def _scouting_decision(
     )
 
 
-def _diagnosis_decision(scenario: FieldScenario) -> WindowDecision:
+def _diagnosis_decision(scenario: FieldScenario, pack: CasePack) -> WindowDecision:
     if scenario.diagnosis_status == "confirmed_fungal":
         return WindowDecision("诊断窗口", "completed_fungal", "已确认真菌性病害，可进入防治决策。", "E004/E008")
     if scenario.diagnosis_status == "confirmed_nonfungal":
@@ -613,6 +818,28 @@ def _diagnosis_decision(scenario: FieldScenario) -> WindowDecision:
             "completed_nonfungal",
             "已排除真菌性病害；不得使用杀菌剂方案，应针对细菌、生理或药害另行处理。",
             "E004/E008",
+        )
+    if scenario.diagnosis_status == "field_triage_fungal":
+        if scenario.symptom_status in {None, "none"}:
+            return WindowDecision(
+                "诊断窗口",
+                "required",
+                "尚未发现或记录可见症状，不能仅凭空头初判跳过核查；请先现场确认典型病斑。",
+                "DB41/T 2668 §4；E008",
+            )
+        disease_config = pack.config["diseases"].get(scenario.target_disease or "", {})
+        if disease_config.get("treatment_policy") == "fungal_open":
+            return WindowDecision(
+                "诊断窗口",
+                "triage_passed",
+                "已按典型田间形态特征（如叶片金黄色至橙黄色夏孢子堆）完成农技初判；须同步拍照并留存3—5片病叶备核。",
+                "DB41/T 2668 §4/§7.3；分级诊断门控",
+            )
+        return WindowDecision(
+            "诊断窗口",
+            "triage_insufficient_complex",
+            "该病害存在真菌、细菌或生理沤根混发可能（如茎基腐需剖秆区分细菌软腐腥臭与真菌霉层），田间目测初判不足以支撑杀菌剂施用，仍须送检确诊。",
+            "A_综述§5.2；E004/E008",
         )
     if scenario.symptom_status is None:
         return WindowDecision(
@@ -694,7 +921,11 @@ def _treatment_decision(
     if policy != "fungal_open":
         raise ValueError(f"不支持的病害决策策略：{policy}")
 
-    if scenario.diagnosis_status != "confirmed_fungal":
+    triage_emergency = (
+        scenario.diagnosis_status == "field_triage_fungal"
+        and scenario.symptom_status in {"sparse", "obvious"}
+    )
+    if scenario.diagnosis_status != "confirmed_fungal" and not triage_emergency:
         if scenario.symptom_status is None:
             return WindowDecision(
                 "病害防治窗口",
@@ -760,6 +991,15 @@ def _treatment_decision(
             "E012",
         )
 
+    if triage_emergency:
+        return WindowDecision(
+            "病害防治窗口",
+            "provisional_emergency_open",
+            f"{disease_config['triage_open_action_prefix']}"
+            f"{recheck_low}—{recheck_high}{disease_config['triage_open_action_suffix']}",
+            disease_config["triage_open_evidence"],
+        )
+
     return WindowDecision(
         "病害防治窗口",
         "open",
@@ -811,7 +1051,11 @@ def _display_number(value: float | None) -> str:
     return "未知" if value is None else f"{value:g}"
 
 
-def assess(scenario: FieldScenario) -> Assessment:
+def assess(
+    scenario: FieldScenario,
+    *,
+    escalation_override: dict[str, Any] | None = None,
+) -> Assessment:
     pack = get_case_pack(scenario.case_id)
     priors = load_priors(scenario.case_id)
     rules = load_rules(scenario.case_id)
@@ -865,32 +1109,42 @@ def assess(scenario: FieldScenario) -> Assessment:
         else "unknown"
     )
     # E14 describes independent regional remote-sensing pixels, not field water.
-    flood_class = "not_available"
+    flood_class = _regional_flood_class(
+        scenario.sar_continuous_flood_days,
+        priors,
+        parameter_uses,
+        pack,
+        risk_model,
+    )
     target_disease_config = pack.config["diseases"].get(
         scenario.target_disease or "",
         {},
     )
-    if scenario.diagnosis_status == "confirmed_nonfungal":
-        suitability = "not_applicable"
-    elif (
-        scenario.target_disease == environment_disease_code
-        and target_disease_config.get("environment_model")
-        == "temperature_humidity"
-    ):
-        suitability = _rust_environment_suitability(
-            scenario.temperature_c,
-            scenario.humidity_pct,
-            rules,
-            environment_rule_ids,
-        )
-    else:
-        suitability = "not_modeled"
-    pressure_points = _pressure_points(scenario, suitability, pack)
+    target_disease_label = target_disease_config.get("short_label", environment_disease_label)
+    suitability, lwd_assisted, extra_env_rules = _disease_environment_suitability(
+        scenario,
+        rules,
+        pack,
+        risk_model,
+    )
+    escalation_policy = pack.config.get("escalation_policy", {})
+    weights_override = escalation_override.get("weights") if escalation_override else None
+    threshold_points = int(
+        escalation_override["threshold_points"]
+        if escalation_override and "threshold_points" in escalation_override
+        else escalation_policy.get("threshold_points", 2)
+    )
+    pressure_points = _pressure_points(
+        scenario,
+        suitability,
+        pack,
+        weights_override=weights_override,
+    )
     high_band = (
         _raise_band(base_band)
         if risk_model != "monitoring_only"
         and core_exposure_complete
-        and pressure_points >= 2
+        and pressure_points >= threshold_points
         else base_band
     )
     data_completeness, missing_inputs = _data_completeness(scenario, pack)
@@ -899,13 +1153,15 @@ def assess(scenario: FieldScenario) -> Assessment:
         surface_water_status,
         waterlogging_status,
         suitability,
+        flood_class,
+        lwd_assisted,
         pack,
     )
 
     windows = (
         _drainage_decision(scenario, rules, rule_ids),
         _scouting_decision(scenario, rules, rule_ids),
-        _diagnosis_decision(scenario),
+        _diagnosis_decision(scenario, pack),
         _treatment_decision(
             scenario,
             rules,
@@ -933,9 +1189,10 @@ def assess(scenario: FieldScenario) -> Assessment:
     environment_rationale = (
         f"已排除真菌性病害，不计算{environment_disease_label}环境适宜度"
         if suitability == "not_applicable"
-        else f"温度或湿度缺失，未判断{environment_disease_label}环境适宜度"
+        else f"关键条件缺失，未判断{target_disease_label}环境适宜度"
         if suitability == "insufficient_data"
-        else f"{environment_disease_label}环境适宜度为{ENVIRONMENT_TEXT[suitability]}"
+        else f"{target_disease_label}环境适宜度为{ENVIRONMENT_TEXT[suitability]}"
+        + ("（由多要素LWD代理小时数辅助判别）" if lwd_assisted else "")
     )
     rationale = [
         (
@@ -944,14 +1201,18 @@ def assess(scenario: FieldScenario) -> Assessment:
         ),
         surface_water_status,
         waterlogging_status,
-        f"生育期{scenario.crop_stage}；情景压力点为{pressure_points}",
+        f"生育期{scenario.crop_stage}；情景压力点为{pressure_points}（升档阈值≥{threshold_points}）",
         environment_rationale,
         f"洪涝前病情基线为{BASELINE_TEXT[scenario.pre_flood_baseline]}",
     ]
+    if flood_class != "not_available":
+        rationale.append(
+            f"独立SAR遥感分级（E14）：{pack.config['labels']['flood_class'].get(flood_class, flood_class)}"
+        )
     if scenario.target_disease != environment_disease_code:
         rationale.append(
-            f"非{environment_disease_label}只提供监测、诊断或管理提示，"
-            "不输出数值病害风险。"
+            f"非{environment_disease_label}仅做机理或环境条件筛查、监测与诊断提示，"
+            "不输出定量发病阈值或自动药剂处方。"
         )
 
     limitations = list(pack.config["limitations"])
@@ -964,9 +1225,12 @@ def assess(scenario: FieldScenario) -> Assessment:
         and suitability != "insufficient_data"
     ):
         evidence_rule_ids.extend(environment_rule_ids.values())
+    for rid in extra_env_rules:
+        if rid not in evidence_rule_ids:
+            evidence_rule_ids.append(rid)
     if (
         scenario.target_disease == environment_disease_code
-        and scenario.diagnosis_status == "confirmed_fungal"
+        and scenario.diagnosis_status in {"confirmed_fungal", "field_triage_fungal"}
     ):
         evidence_rule_ids.append(rule_ids["treatment_recheck"])
     evidence_parameter_ids = tuple(

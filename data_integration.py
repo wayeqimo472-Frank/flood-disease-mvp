@@ -510,3 +510,71 @@ def geometry_template() -> bytes:
         "features": [],
     }
     return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def derive_sar_exposure_state(
+    date_str: str,
+    sar_field_df: pd.DataFrame,
+    flood_start_date: str,
+    *,
+    inundated_threshold_pct: float = 5.0,
+    max_flood_cap_days: float = 30.0,
+) -> dict[str, float | bool]:
+    """Derive daily field exposure state and SAR flood duration from S1 time series."""
+    current = pd.Timestamp(date_str)
+    start = pd.Timestamp(flood_start_date)
+    if current < start:
+        return {
+            "flood_days": 0.0,
+            "waterlog_days": 0.0,
+            "drainage_delay_hours": 0.0,
+            "standing_water": False,
+            "sar_continuous_flood_days": 0.0,
+        }
+
+    ordered = sar_field_df.copy()
+    ordered["_dt"] = pd.to_datetime(ordered["event_date"])
+    post = ordered[ordered["_dt"] >= start].sort_values("_dt")
+    inundated = post[post["flooded_area_pct"].astype(float) >= inundated_threshold_pct]
+
+    if inundated.empty:
+        elapsed = float(min((current - start).days + 1, max_flood_cap_days))
+        return {
+            "flood_days": elapsed,
+            "waterlog_days": 0.0,
+            "drainage_delay_hours": float(min(elapsed * 24.0, 720.0)),
+            "standing_water": current <= start + pd.Timedelta(days=1),
+            "sar_continuous_flood_days": elapsed,
+        }
+
+    last_inundated_dt = inundated["_dt"].max()
+    after_last = post[
+        (post["_dt"] > last_inundated_dt)
+        & (post["flooded_area_pct"].astype(float) < inundated_threshold_pct)
+    ]
+    if after_last.empty:
+        est_recession_dt = None
+    else:
+        first_dry_dt = after_last["_dt"].min()
+        est_recession_dt = last_inundated_dt + (first_dry_dt - last_inundated_dt) / 2
+
+    if est_recession_dt is None or current <= est_recession_dt:
+        active_days = float(min((current - start).days + 1, max_flood_cap_days))
+        return {
+            "flood_days": active_days,
+            "waterlog_days": 0.0,
+            "drainage_delay_hours": float(min(active_days * 24.0, 720.0)),
+            "standing_water": True,
+            "sar_continuous_flood_days": active_days,
+        }
+
+    peak_inund_days = float(min((est_recession_dt - start).days + 1, max_flood_cap_days))
+    days_after = (current - est_recession_dt).days
+    waterlog_days = float(max(0, min(10, 12 - days_after)))
+    return {
+        "flood_days": peak_inund_days,
+        "waterlog_days": waterlog_days,
+        "drainage_delay_hours": float(min(peak_inund_days * 24.0, 720.0)),
+        "standing_water": False,
+        "sar_continuous_flood_days": peak_inund_days,
+    }

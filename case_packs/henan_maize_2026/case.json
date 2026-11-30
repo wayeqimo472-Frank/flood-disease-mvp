@@ -39,12 +39,16 @@
       "pending_evidence": "E008；E4安全合规",
       "open_action_prefix": "已确认真菌性病害且作业条件允许；按登记标签和当地植保意见处置，",
       "open_action_suffix": "天后复查，不自动开具药剂和剂量。",
-      "open_evidence": "E02/E011；E010不构成处方"
+      "open_evidence": "E02/E011；E010不构成处方",
+      "triage_open_action_prefix": "灾后应急抢防窗口开启（基于农技田间典型夏孢子堆特征初判）：可按DB41/T 2668与当地植保指导选用登记药剂先行防控，",
+      "triage_open_action_suffix": "天后复查并同步核验留存病叶样本；系统不自动开具药名与剂量。",
+      "triage_open_evidence": "DB41/T 2668 §7.3（见零星病叶即防）；孙静2025；R018/R019分级门控"
     },
     "stem_rot": {
-      "label": "茎基腐病（仅监测/诊断）",
+      "label": "茎基腐病（涝渍机理筛查/需送检）",
       "short_label": "茎基腐病",
-      "environment_model": "none",
+      "environment_model": "waterlogging_root_stress",
+      "rule_id": "R021",
       "treatment_policy": "diagnosis_only",
       "conflict_stages": ["V3", "V6"],
       "stage_note": "茎基腐病多在涝后中后期显症，当前只能做监测与诊断准备。",
@@ -52,9 +56,10 @@
       "treatment_evidence": "A2纳入建议；E010安全边界"
     },
     "leaf_spot": {
-      "label": "小斑/弯孢叶斑类（仅监测）",
+      "label": "小斑/弯孢叶斑类（暖湿参考/仅监测）",
       "short_label": "叶斑类病害",
-      "environment_model": "none",
+      "environment_model": "warm_humid_reference",
+      "rule_id": "R022",
       "treatment_policy": "consult_only",
       "stage_note": "",
       "confirmed_action": "已确认真菌性叶斑类病害，但当前没有河南灾后定量参数；药剂和剂量必须以诊断结果、登记标签和当地植保意见为准。",
@@ -65,9 +70,10 @@
       "pending_evidence": "A2/D3/E008"
     },
     "ear_rot": {
-      "label": "穗腐病（后期监测）",
+      "label": "穗腐病（灌浆暖湿监测）",
       "short_label": "穗腐病",
-      "environment_model": "none",
+      "environment_model": "grain_fill_warm_humid",
+      "rule_id": "R023",
       "treatment_policy": "harvest_monitoring",
       "conflict_stages": ["V3", "V6", "VT"],
       "stage_note": "穗腐病重点在灌浆成熟期，当前生育期与该病害主要窗口不一致。",
@@ -131,6 +137,7 @@
     "diagnosis": {
       "not_assessed": "尚未诊断",
       "suspected": "疑似，但未确诊",
+      "field_triage_fungal": "农技田间典型特征初判（未送实验室）",
       "confirmed_fungal": "已确认真菌性病害",
       "confirmed_nonfungal": "已排除真菌性病害"
     },
@@ -152,7 +159,11 @@
       "no": "否，当前无明水"
     },
     "flood_class": {
-      "not_available": "暂无独立遥感像元数据"
+      "not_available": "暂无独立遥感像元数据",
+      "below_moderate_remote": "遥感连续淹没<3天（未达中度分级）",
+      "moderate_remote": "遥感中度受淹（连续3—4天，E14）",
+      "severe_remote": "遥感重度受淹（连续5—6天，E14）",
+      "no_harvest_remote": "遥感绝收高危区（连续≥7天，E14）"
     },
     "environment": {
       "optimal": "适宜：24—28℃且RH≥90%",
@@ -284,6 +295,25 @@
     "ten_day_rule": "R002"
   },
   "environment_disease_code": "southern_rust",
+  "lwd_proxy_rule_id": "R020",
+  "regional_sar_parameters": {
+    "moderate": "P019",
+    "severe": "P020",
+    "no_harvest": "P021"
+  },
+  "escalation_policy": {
+    "evidence_level": "H_heuristic",
+    "threshold_points": 2,
+    "weights": {
+      "disease_pressure_high": 1,
+      "baseline_established": 2,
+      "baseline_sporadic": 1,
+      "symptom_sparse": 1,
+      "symptom_obvious": 2,
+      "environment_optimal": 2,
+      "environment_favorable": 1
+    }
+  },
   "environment_rules": {
     "temperature_range": "R006",
     "optimal_temperature": "R007",

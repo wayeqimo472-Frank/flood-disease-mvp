@@ -120,6 +120,7 @@
     "diagnosis": {
       "not_assessed": "尚未诊断",
       "suspected": "疑似，但未确诊",
+      "field_triage_fungal": "农技田间典型特征初判（未送实验室）",
       "confirmed_fungal": "已确认真菌性病害",
       "confirmed_nonfungal": "已排除真菌性病害"
     },
@@ -141,7 +142,11 @@
       "no": "否，当前无明水"
     },
     "flood_class": {
-      "not_available": "暂无独立遥感像元数据"
+      "not_available": "暂无独立遥感像元数据",
+      "below_moderate_remote": "遥感连续淹没<3天（未达中度分级）",
+      "moderate_remote": "遥感中度受淹（连续3—4天，E14）",
+      "severe_remote": "遥感重度受淹（连续5—6天，E14）",
+      "no_harvest_remote": "遥感绝收高危区（连续≥7天，E14）"
     },
     "environment": {
       "optimal": "未在本案例建模",

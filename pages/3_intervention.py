@@ -1,7 +1,11 @@
 import pandas as pd
 import streamlit as st
 
-from robustness import UncertaintyBounds, analyze_robustness
+from robustness import (
+    UncertaintyBounds,
+    analyze_heuristic_sensitivity,
+    analyze_robustness,
+)
 from simulation_evidence import load_summary
 from ui_components import page_header, render_window_cards
 from ui_common import (
@@ -210,6 +214,25 @@ with rob_right:
             st.write(f"- {item}")
     else:
         st.write("- 当前误差区间内各窗口均未发生状态翻转。")
+
+st.subheader("H 级启发式加分与升档阈值敏感性审计")
+st.caption(
+    "风险升档中的周边压力、基线、症状和环境加分权重属于团队 H 级启发式设定。下方展示当前情景在 6 种替代权重与阈值方案下的结果变化，用于区分“硬文献锚点”与“启发式升档”。"
+)
+heuristic_report = analyze_heuristic_sensitivity(base_scenario)
+heur_cols = st.columns(3)
+heur_cols[0].metric("纯 A/B 暴露锚点", heuristic_report.anchor_only_label)
+heur_cols[1].metric("当前综合优先级", heuristic_report.current_label)
+heur_cols[2].metric(
+    "6 种权重方案一致率",
+    f"{heuristic_report.scheme_agreement_pct:.1f}%",
+)
+st.info(heuristic_report.summary_note)
+st.dataframe(
+    pd.DataFrame(heuristic_report.scheme_results),
+    hide_index=True,
+    width="stretch",
+)
 
 st.subheader("判断边界")
 known_col, unknown_col = st.columns(2, gap="large")

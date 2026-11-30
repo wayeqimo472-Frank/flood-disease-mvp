@@ -96,6 +96,8 @@ WINDOW_STATUS_LABELS = {
     "scheduled": "按计划执行",
     "completed_fungal": "已确认真菌性",
     "completed_nonfungal": "已排除真菌性",
+    "triage_passed": "农技初判通过（留样备核）",
+    "triage_insufficient_complex": "复合病原需剖检/送检",
     "standby": "待触发",
     "required": "必须诊断",
     "diagnosis_only": "仅监测诊断",
@@ -108,8 +110,42 @@ WINDOW_STATUS_LABELS = {
     "prepare_early": "提前准备",
     "monitor": "持续监测",
     "pending_diagnosis": "等待诊断",
+    "provisional_emergency_open": "应急抢防开启（农技初判）",
     "consult_only": "仅咨询当地植保",
 }
+
+
+def environment_detail_label(result, target_disease: str | None = None) -> str:
+    suitability = result.environment_suitability
+    if result.risk_model == "monitoring_only" or suitability in {
+        "not_modeled",
+        "not_applicable",
+        "insufficient_data",
+    }:
+        return ENVIRONMENT_LABELS[suitability]
+    disease_cfg = CASE_CONFIG["diseases"].get(target_disease or "", {})
+    env_model = disease_cfg.get("environment_model", "temperature_humidity")
+    if env_model == "waterlogging_root_stress":
+        return {
+            "optimal": "高危诱发：抽雄/灌浆期遭遇≥3天明水或≥5天渍水且≥25℃（R021）",
+            "favorable": "较易诱发：抽雄/灌浆期遭遇≥3天明水或≥5天渍水（R021）",
+            "partial": "存在根系缺氧胁迫但尚未进入主要显症窗口",
+            "unfavorable": "当前无明显淹水/渍水根系胁迫",
+        }.get(suitability, ENVIRONMENT_LABELS[suitability])
+    if env_model == "warm_humid_reference":
+        return {
+            "optimal": "暖湿适宜：28—32℃且RH≥90%（C级参考，R022）",
+            "favorable": "暖湿较宜：25—35℃且高湿或LWD代理≥8h（C级参考，R022）",
+            "partial": "仅部分温湿条件满足（C级参考）",
+            "unfavorable": "当前温湿不利于叶斑扩展",
+        }.get(suitability, ENVIRONMENT_LABELS[suitability])
+    if env_model == "grain_fill_warm_humid":
+        return {
+            "favorable": "灌浆期暖湿：R3期且15—28℃、RH≥75%（C级参考，R023）",
+            "partial": "灌浆期仅部分温湿条件满足（C级参考）",
+            "unfavorable": "当前生育期或温湿不在穗腐典型窗口",
+        }.get(suitability, ENVIRONMENT_LABELS[suitability])
+    return ENVIRONMENT_LABELS[suitability]
 
 
 def activate_case(case_id: str) -> None:
@@ -166,8 +202,15 @@ def activate_case(case_id: str) -> None:
     st.session_state._active_case_id = case_id
 
 
+OPTIONAL_COUPLED_FIELDS = ("lwd_proxy_wet_hours", "sar_continuous_flood_days")
+
+
 def clone_inputs(values: dict[str, object]) -> dict[str, object]:
-    return {field: values.get(field) for field in INPUT_FIELDS}
+    cloned = {field: values.get(field) for field in INPUT_FIELDS}
+    for field in OPTIONAL_COUPLED_FIELDS:
+        if field in values:
+            cloned[field] = values.get(field)
+    return cloned
 
 
 def scenario_from_inputs(
@@ -194,6 +237,8 @@ def scenario_from_inputs(
         humidity_pct=values["humidity_pct"],
         wind_speed_ms=values["wind_speed_ms"],
         case_id=active_case_id,
+        lwd_proxy_wet_hours=values.get("lwd_proxy_wet_hours"),
+        sar_continuous_flood_days=values.get("sar_continuous_flood_days"),
     )
 
 
@@ -320,6 +365,10 @@ def render_priority_notice(result) -> None:
 def render_safety_notices(result) -> None:
     if any(item.status == "pending_diagnosis" for item in result.windows):
         st.error("已出现疑似症状但尚未确诊：先取样诊断，禁止直接依据风险等级用药。")
+    if any(item.status == "triage_insufficient_complex" for item in result.windows):
+        st.error("该病害存在复合病原（真菌/细菌/生理）可能，田间目测初判不足以开药，必须先送检确诊。")
+    if any(item.status == "provisional_emergency_open" for item in result.windows):
+        st.info("应急抢防提示：已依据农技田间典型夏孢子堆特征开启临时防控窗口，施药时须留存 3—5 片病叶备核。")
     if result.field_evidence_status == "已排除真菌性病害":
         st.error("已完成真菌排除：不得沿用真菌性病害防治路径或推荐杀菌剂。")
     if any(item.status == "data_insufficient" for item in result.windows):

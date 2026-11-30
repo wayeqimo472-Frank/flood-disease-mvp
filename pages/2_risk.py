@@ -1,6 +1,7 @@
 import pandas as pd
 import streamlit as st
 
+from lwd_calibration import estimate_lwd_hour_probability
 from risk_engine import assess
 from ui_components import page_header
 from ui_common import (
@@ -13,7 +14,6 @@ from ui_common import (
     DEFAULT_PRESET,
     DIAGNOSIS_LABELS,
     DISEASE_LABELS,
-    ENVIRONMENT_LABELS,
     ENVIRONMENT_METRIC_LABELS,
     FLOOD_CLASS_LABELS,
     PRESSURE_LABELS,
@@ -22,6 +22,7 @@ from ui_common import (
     STANDING_WATER_LABELS,
     SYMPTOM_LABELS,
     current_source_label,
+    environment_detail_label,
     render_assessment_status,
     render_metric_cards,
     render_priority_notice,
@@ -256,6 +257,47 @@ with input_3:
         key=wind_key,
         placeholder="缺失",
     )
+    enable_coupled = st.checkbox(
+        "启用遥感与微气象代理耦合（可选）",
+        value=False,
+        key=f"enable_coupled::{preset_name}",
+    )
+    if enable_coupled:
+        lwd_key = f"lwd_proxy_wet_hours::{preset_name}"
+        _init_number(lwd_key, "lwd_proxy_wet_hours", None)
+        lwd_proxy_wet_hours = st.number_input(
+            "日均LWD代理湿润时长（小时/日）",
+            min_value=0.0,
+            max_value=24.0,
+            value=None,
+            step=1.0,
+            key=lwd_key,
+            placeholder="缺失",
+        )
+        sar_key = f"sar_continuous_flood_days::{preset_name}"
+        _init_number(sar_key, "sar_continuous_flood_days", None)
+        sar_continuous_flood_days = st.number_input(
+            "独立SAR区域连续淹没天数（天）",
+            min_value=0.0,
+            max_value=60.0,
+            value=None,
+            step=1.0,
+            key=sar_key,
+            placeholder="缺失",
+        )
+        lwd_hour = estimate_lwd_hour_probability(
+            temperature_c,
+            humidity_pct,
+            wind_speed_ms=wind_speed_ms,
+        )
+        if lwd_hour.wet_probability is not None:
+            st.caption(
+                f"单小时物理/代理湿润参考：DPD={lwd_hour.dew_point_depression_c}℃，"
+                f"湿润概率={lwd_hour.wet_probability:.2f}（{lwd_hour.evidence_level}）"
+            )
+    else:
+        lwd_proxy_wet_hours = None
+        sar_continuous_flood_days = None
 
 inputs = {
     "crop_stage": crop_stage,
@@ -272,6 +314,8 @@ inputs = {
     "temperature_c": temperature_c,
     "humidity_pct": humidity_pct,
     "wind_speed_ms": wind_speed_ms,
+    "lwd_proxy_wet_hours": lwd_proxy_wet_hours,
+    "sar_continuous_flood_days": sar_continuous_flood_days,
 }
 
 modified_fields: list[str] = []
@@ -292,6 +336,10 @@ if not is_custom:
         ("平均相对湿度", humidity_pct, input_defaults["humidity_pct"]),
         ("预计作业风速", wind_speed_ms, input_defaults["wind_speed_ms"]),
     ]
+    if lwd_proxy_wet_hours is not None:
+        comparisons.append(("日均LWD代理湿润时长", lwd_proxy_wet_hours, None))
+    if sar_continuous_flood_days is not None:
+        comparisons.append(("独立SAR连续淹没天数", sar_continuous_flood_days, None))
     modified_fields = [
         label for label, current, original in comparisons if current != original
     ]
@@ -333,9 +381,13 @@ st.caption(
     f"风速={'缺失' if wind_speed_ms is None else f'{wind_speed_ms:g}m/s'}。"
 )
 st.caption(
-    f"区域受淹分级（E14）：{FLOOD_CLASS_LABELS[result.regional_flood_class]}，"
-    "未用田块明水天数替代；"
-    f"环境判据：{ENVIRONMENT_LABELS[result.environment_suitability]}"
+    f"区域受淹分级（E14）：{FLOOD_CLASS_LABELS.get(result.regional_flood_class, result.regional_flood_class)}，"
+    + (
+        "由独立SAR连续淹没天数触发；"
+        if result.regional_flood_class != "not_available"
+        else "未用田块明水天数替代；"
+    )
+    + f"环境判据：{environment_detail_label(result, target_disease)}"
 )
 
 render_priority_notice(result)

@@ -18,7 +18,11 @@ os.environ.setdefault("FLOOD_APP_DB_PATH", str(ROBUST_TEST_DIR / "app.db"))
 atexit.register(lambda: os.path.exists(ROBUST_TEST_DIR) and __import__("shutil").rmtree(ROBUST_TEST_DIR, ignore_errors=True))
 
 from risk_engine import FieldScenario  # noqa: E402
-from robustness import UncertaintyBounds, analyze_robustness  # noqa: E402
+from robustness import (  # noqa: E402
+    UncertaintyBounds,
+    analyze_heuristic_sensitivity,
+    analyze_robustness,
+)
 
 
 class RobustnessAndNewPagesTests(unittest.TestCase):
@@ -148,6 +152,31 @@ class RobustnessAndNewPagesTests(unittest.TestCase):
         replay_selector = next(s for s in app.selectbox if s.label == "选择回放案例")
         replay_selector.set_value("涿州 2023（蓄滞洪区＋超标准行洪）").run(timeout=20)
         self.assertFalse(app.exception)
+
+    def test_heuristic_weight_sensitivity_distinguishes_anchor_vs_escalated(self) -> None:
+        escalated_base = FieldScenario(
+            crop_stage="V6",
+            flood_days=5.0,
+            waterlog_days=3.0,
+            drainage_delay_hours=48.0,
+            standing_water=False,
+            target_disease="southern_rust",
+            symptom_status="none",
+            diagnosis_status="not_assessed",
+            pre_flood_baseline="unknown",
+            cultivar_name="unknown",
+            disease_pressure="high",
+            temperature_c=27.0,
+            humidity_pct=95.0,
+            wind_speed_ms=2.0,
+            case_id="henan_maize_2026",
+        )
+        report = analyze_heuristic_sensitivity(escalated_base)
+        self.assertEqual(report.anchor_only_label, "中")
+        self.assertEqual(report.current_label, "中—高")
+        self.assertTrue(report.is_heuristic_escalated)
+        self.assertEqual(len(report.scheme_results), 6)
+        self.assertLess(report.scheme_agreement_pct, 100.0)
 
 
 if __name__ == "__main__":

@@ -56,6 +56,10 @@ class HistoricalReplayAndTrialTests(unittest.TestCase):
         )
         milestones = timeline[timeline["official_milestone"].fillna("") != ""]
         self.assertGreaterEqual(len(milestones), 6)
+        self.assertIn("sar_continuous_flood_days", timeline.columns)
+        self.assertIn("regional_flood_class", timeline.columns)
+        self.assertTrue((timeline["regional_flood_class"] != "not_available").any())
+        self.assertGreater(int(summary["favorable_or_optimal_days"]), 10)
 
     def test_xunxian_2021_and_zhuozhou_2023_replays_and_comparison(self) -> None:
         comp = pd.read_csv(REPLAY_DIR / "multi_event_comparison_summary.csv")
@@ -91,6 +95,8 @@ class HistoricalReplayAndTrialTests(unittest.TestCase):
         self.assertLess(float(x_summary["control_peak_pct"]), 1.0)
         x_timeline = pd.read_csv(REPLAY_DIR / "xunxian_2021_replay_timeline.csv")
         self.assertEqual(len(x_timeline), 70)
+        self.assertTrue((x_timeline["environment_suitability"] != "not_modeled").all())
+        self.assertIn("regional_flood_class", x_timeline.columns)
 
         # Zhuozhou 2023: 5-pass rapid flood diversion and fast recession
         z_geo = parse_geojson_geometries(

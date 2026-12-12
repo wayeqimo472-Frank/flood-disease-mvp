@@ -6,7 +6,15 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from batch_io import assess_csv, result_csv, template_csv
+from batch_io import (
+    assess_csv,
+    build_round1_remote_screening_csv,
+    list_remote_screening_dates,
+    list_remote_screening_events,
+    result_csv,
+    sort_results_by_priority,
+    template_csv,
+)
 from storage import (
     DEFAULT_DB_PATH,
     create_backup,
@@ -17,7 +25,16 @@ from storage import (
     save_import_batch,
 )
 from ui_components import page_header, render_supporting_media
-from ui_common import CASE_CONFIG, CASE_PACK, DISEASE_LABELS, render_assessment_status
+from ui_common import (
+    CASE_CONFIG,
+    CASE_PACK,
+    DISEASE_LABELS,
+    PRESSURE_LABELS,
+    STAGE_LABELS,
+    WINDOW_STATUS_LABELS,
+    load_field_record_into_risk_page,
+    render_assessment_status,
+)
 
 
 initialize_database()
@@ -53,11 +70,173 @@ def _clear_field_upload() -> None:
     st.session_state.pop("field_upload", None)
     st.session_state.pop("field_uploader", None)
 
+
+def _ingest_csv_into_session(file_name: str, content: bytes) -> None:
+    signature = sha256(content).hexdigest()
+    current_upload = st.session_state.get("field_upload")
+    if current_upload is not None and current_upload["signature"] == signature:
+        return
+    try:
+        batch_results, batch_errors = assess_csv(content)
+    except ValueError as error:
+        st.error(f"新上传文件未应用：{error}")
+        return
+    version = 1 if current_upload is None else current_upload["version"] + 1
+    try:
+        batch_id = save_import_batch(
+            file_name,
+            content,
+            batch_results,
+            batch_errors,
+        )
+    except (OSError, sqlite3.Error, ValueError) as error:
+        batch_id = None
+        st.error(f"文件已计算，但写入数据库失败：{error}")
+    st.session_state.field_upload = {
+        "file_name": file_name,
+        "content": content,
+        "size": len(content),
+        "uploaded_at": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "signature": signature,
+        "version": version,
+        "results": batch_results,
+        "errors": batch_errors,
+        "batch_id": batch_id,
+    }
+
+
+def _render_triage_summary_and_handoff(
+    raw_results: pd.DataFrame,
+    key_prefix: str,
+) -> pd.DataFrame:
+    sorted_df = sort_results_by_priority(raw_results)
+    summary_cols = [
+        ("priority_order", "排查序号"),
+        ("field_id", "田块编号"),
+        ("risk_label", "处置优先级"),
+        ("drainage_status", "第一步·排水"),
+        ("scouting_status", "第二步·巡田"),
+        ("diagnosis_window_status", "第三步·查病因"),
+        ("treatment_status", "第四步·防控"),
+        ("missing_inputs", "待现场核查缺项"),
+    ]
+    summary_rows: list[dict[str, object]] = []
+    for _, row in sorted_df.iterrows():
+        entry: dict[str, object] = {}
+        for col, label in summary_cols:
+            val = row.get(col, "")
+            if col.endswith("_status") and str(val) in WINDOW_STATUS_LABELS:
+                entry[label] = WINDOW_STATUS_LABELS[str(val)]
+            else:
+                entry[label] = "" if pd.isna(val) else val
+        summary_rows.append(entry)
+    st.caption("已按处置优先级从高到低自动排序，每块田同步给出四段窗口状态：")
+    st.dataframe(
+        pd.DataFrame(summary_rows),
+        hide_index=True,
+        width="stretch",
+        height=min(280, 44 + 35 * len(summary_rows)),
+    )
+
+    options = list(range(len(sorted_df)))
+
+    def _fmt_option(idx: int) -> str:
+        r = sorted_df.iloc[idx]
+        missing = str(r.get("missing_inputs") or "").strip()
+        miss_hint = f" | 待补：{missing[:24]}" if missing else ""
+        return f"第 {r['priority_order']} 位 · {r['field_id']}（{r['risk_label']}）{miss_hint}"
+
+    pick_col, btn_col = st.columns([1.4, 0.8], vertical_alignment="bottom")
+    with pick_col:
+        selected_idx = st.selectbox(
+            "选择地块进入第二轮现场回填与四窗口/抗抖动细查",
+            options=options,
+            format_func=_fmt_option,
+            key=f"{key_prefix}_handoff_select",
+        )
+    with btn_col:
+        if st.button(
+            "一键带入风险情景筛查页",
+            key=f"{key_prefix}_handoff_btn",
+            type="primary",
+            width="stretch",
+        ):
+            load_field_record_into_risk_page(sorted_df.iloc[selected_idx].to_dict())
+            st.switch_page("pages/2_risk.py")
+
+    return sorted_df
+
+
 LOCAL_TRIAL_TEMPLATE_PATH = (
     Path(__file__).resolve().parents[1]
     / "data"
     / "local_trial_observation_template_v0.1.csv"
 )
+
+remote_events = list_remote_screening_events()
+if remote_events and CASE_PACK.case_id == "henan_maize_2026":
+    with st.expander(
+        "第一轮：无需下田，一键生成远程粗排表（雷达卫星 + 开放气象）",
+        expanded=False,
+    ):
+        st.caption(
+            "基于已校验的 Sentinel-1 雷达淹没时序与逐日气象网格，按播期台账批量生成第一轮粗排表。"
+            "症状、诊断与现场作业风速保持留空，排清先后顺序后再带清单精准下田。"
+        )
+        ev_map = {item["slug"]: item for item in remote_events}
+        c1, c2, c3, c4 = st.columns([1.3, 1.0, 0.9, 0.9])
+        with c1:
+            selected_slug = st.selectbox(
+                "受灾区域事件",
+                options=list(ev_map),
+                format_func=lambda slug: ev_map[slug]["label"],
+                key="round1_event_slug",
+            )
+        dates = list_remote_screening_dates(selected_slug)
+        default_date = ev_map[selected_slug]["default_date"]
+        date_idx = dates.index(default_date) if default_date in dates else max(len(dates) - 1, 0)
+        with c2:
+            selected_date = st.selectbox(
+                "粗排日期",
+                options=dates,
+                index=date_idx,
+                key=f"round1_date::{selected_slug}",
+            )
+        stage_keys = list(STAGE_LABELS)
+        default_stage = ev_map[selected_slug]["default_stage"]
+        stage_idx = stage_keys.index(default_stage) if default_stage in stage_keys else 0
+        with c3:
+            selected_stage = st.selectbox(
+                "区域玉米生育期（按播期）",
+                options=stage_keys,
+                index=stage_idx,
+                format_func=STAGE_LABELS.get,
+                key="round1_crop_stage",
+            )
+        pressure_keys = list(PRESSURE_LABELS)
+        pressure_idx = pressure_keys.index("high") if "high" in pressure_keys else 0
+        with c4:
+            selected_pressure = st.selectbox(
+                "区域病害预警压力",
+                options=pressure_keys,
+                index=pressure_idx,
+                format_func=PRESSURE_LABELS.get,
+                key="round1_disease_pressure",
+            )
+        if st.button(
+            "一键生成第一轮远程粗排表并排序",
+            key="round1_generate_btn",
+            type="primary",
+        ):
+            r1_name, r1_bytes = build_round1_remote_screening_csv(
+                event_slug=selected_slug,
+                obs_date=selected_date,
+                crop_stage=selected_stage,
+                disease_pressure=selected_pressure,
+                case_id=CASE_PACK.case_id,
+            )
+            _ingest_csv_into_session(r1_name, r1_bytes)
+            st.success(f"已生成并计算第一轮远程粗排表：{r1_name}")
 
 template_col, upload_col = st.columns([0.7, 1.3], gap="large")
 with template_col:
@@ -104,37 +283,7 @@ with upload_col:
     )
 
 if uploaded_csv is not None:
-    content = uploaded_csv.getvalue()
-    signature = sha256(content).hexdigest()
-    current_upload = st.session_state.get("field_upload")
-    if current_upload is None or current_upload["signature"] != signature:
-        try:
-            batch_results, batch_errors = assess_csv(content)
-        except ValueError as error:
-            st.error(f"新上传文件未应用：{error}")
-        else:
-            version = 1 if current_upload is None else current_upload["version"] + 1
-            try:
-                batch_id = save_import_batch(
-                    uploaded_csv.name,
-                    content,
-                    batch_results,
-                    batch_errors,
-                )
-            except (OSError, sqlite3.Error, ValueError) as error:
-                batch_id = None
-                st.error(f"文件已计算，但写入数据库失败：{error}")
-            st.session_state.field_upload = {
-                "file_name": uploaded_csv.name,
-                "content": content,
-                "size": len(content),
-                "uploaded_at": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
-                "signature": signature,
-                "version": version,
-                "results": batch_results,
-                "errors": batch_errors,
-                "batch_id": batch_id,
-            }
+    _ingest_csv_into_session(uploaded_csv.name, uploaded_csv.getvalue())
 
 current_upload = st.session_state.get("field_upload")
 if current_upload is None:
@@ -159,13 +308,18 @@ else:
         st.dataframe(batch_errors, hide_index=True, width="stretch")
     if not batch_results.empty:
         st.success(f"当前版本包含 {len(batch_results)} 条有效记录。")
-        st.dataframe(batch_results, hide_index=True, width="stretch", height=320)
+        sorted_results = _render_triage_summary_and_handoff(
+            batch_results,
+            key_prefix="current_batch",
+        )
+        with st.expander("展开全部原始字段与完整计算结果", expanded=False):
+            st.dataframe(sorted_results, hide_index=True, width="stretch", height=320)
         stdownload, original_download = st.columns(2)
         with stdownload:
             st.download_button(
-                "下载原始字段＋计算结果CSV",
-                data=result_csv(batch_results),
-                file_name="field_assessment_results_v0.4.csv",
+                "下载按优先级排序的完整计算结果CSV",
+                data=result_csv(sorted_results),
+                file_name="field_assessment_results_sorted.csv",
                 mime="text/csv",
                 width="stretch",
             )
@@ -215,18 +369,23 @@ if history:
     persisted_results = load_batch_results(selected_batch_id)
     if not persisted_results.empty:
         st.caption(f"批次 {selected_batch_id} 共 {len(persisted_results)} 条有效记录。")
-        st.dataframe(
+        sorted_persisted = _render_triage_summary_and_handoff(
             persisted_results,
-            hide_index=True,
-            width="stretch",
-            height=280,
+            key_prefix=f"history_batch_{selected_batch_id}",
         )
+        with st.expander("展开数据库批次完整字段", expanded=False):
+            st.dataframe(
+                sorted_persisted,
+                hide_index=True,
+                width="stretch",
+                height=280,
+            )
         persisted_name, persisted_raw = load_raw_batch(selected_batch_id)
         result_download, raw_download = st.columns(2)
         with result_download:
             st.download_button(
-                "下载数据库批次计算结果",
-                data=result_csv(persisted_results),
+                "下载数据库批次排序结果",
+                data=result_csv(sorted_persisted),
                 file_name=f"batch_{selected_batch_id}_results.csv",
                 mime="text/csv",
                 width="stretch",

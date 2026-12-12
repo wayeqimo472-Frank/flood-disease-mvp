@@ -319,5 +319,32 @@ class AppSmokeTests(unittest.TestCase):
         self.assertTrue(any("field.csv" in item.value for item in app.markdown))
         self.assertTrue(any("v1" in item.value for item in app.markdown))
 
+    def test_round1_remote_screening_and_one_click_handoff_to_risk_page(self) -> None:
+        app = self._field_data_app()
+        gen_btn = next(
+            btn for btn in app.button if "一键生成第一轮远程粗排表" in btn.label
+        )
+        gen_btn.click().run(timeout=20)
+        self.assertFalse(app.exception)
+        summary = next(
+            item.value
+            for item in app.dataframe
+            if "排查序号" in item.value.columns
+        )
+        self.assertEqual(len(summary), 4)
+        self.assertEqual(summary.iloc[-1]["田块编号"], "SHEQI_CTRL_01")
+        top_field = summary.iloc[0]["田块编号"]
+
+        handoff_btn = next(
+            btn for btn in app.button if btn.label == "一键带入风险情景筛查页"
+        )
+        handoff_btn.click().run(timeout=20)
+        self.assertFalse(app.exception)
+        self.assertEqual(app.title[0].value, "风险情景筛查")
+        self.assertTrue(
+            any(top_field in item.value for item in app.success)
+        )
+        self.assertTrue(app.checkbox[0].value)
+
 if __name__ == "__main__":
     unittest.main()

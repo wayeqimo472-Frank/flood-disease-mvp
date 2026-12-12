@@ -9,7 +9,14 @@ import pandas as pd
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIR))
 
-from batch_io import TEMPLATE_COLUMNS, assess_csv, result_csv, template_csv  # noqa: E402
+from batch_io import (  # noqa: E402
+    TEMPLATE_COLUMNS,
+    assess_csv,
+    build_round1_remote_screening_csv,
+    result_csv,
+    sort_results_by_priority,
+    template_csv,
+)
 
 
 class BatchIoTests(unittest.TestCase):
@@ -164,6 +171,53 @@ class BatchIoTests(unittest.TestCase):
         self.assertEqual(set(results["evidence_level"]), {"EXTERNAL_OBSERVED"})
         self.assertEqual(results["risk_label"].nunique(), 1)
         self.assertIn("仅监测", results.iloc[0]["risk_label"])
+
+    def test_sort_results_by_priority_orders_highest_risk_first_with_four_windows(self) -> None:
+        results, errors = assess_csv(
+            self._csv(
+                [
+                    self._row(
+                        field_id="LOW_FIELD",
+                        flood_days="1",
+                        waterlog_days="0",
+                        drainage_delay_hours="6",
+                        disease_pressure="low",
+                    ),
+                    self._row(
+                        field_id="MISSING_FIELD",
+                        crop_stage="",
+                        flood_days="",
+                        waterlog_days="",
+                    ),
+                    self._row(
+                        field_id="HIGH_FIELD",
+                        flood_days="6",
+                        waterlog_days="5",
+                        drainage_delay_hours="72",
+                        symptom_status="obvious",
+                        disease_pressure="high",
+                    ),
+                ]
+            )
+        )
+        self.assertTrue(errors.empty)
+        for col in ("drainage_status", "scouting_status", "diagnosis_window_status", "treatment_status"):
+            self.assertIn(col, results.columns)
+        ordered = sort_results_by_priority(results)
+        self.assertEqual(list(ordered["field_id"]), ["HIGH_FIELD", "LOW_FIELD", "MISSING_FIELD"])
+        self.assertEqual(list(ordered["priority_order"]), [1, 2, 3])
+
+    def test_round1_remote_screening_leaves_field_inputs_blank_and_ranks_flooded_first(self) -> None:
+        file_name, csv_bytes = build_round1_remote_screening_csv("sheqi_2024", "2024-07-17")
+        self.assertIn("sheqi_2024", file_name)
+        results, errors = assess_csv(csv_bytes)
+        self.assertTrue(errors.empty)
+        self.assertEqual(len(results), 4)
+        ordered = sort_results_by_priority(results)
+        self.assertEqual(ordered.iloc[-1]["field_id"], "SHEQI_CTRL_01")
+        self.assertTrue((ordered["symptom_status"] == "").all())
+        self.assertTrue(ordered["wind_speed_ms"].isna().all())
+        self.assertTrue((ordered["treatment_status"] != "open").all())
 
 
 if __name__ == "__main__":

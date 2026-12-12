@@ -7,7 +7,7 @@ from pathlib import Path
 import streamlit as st
 
 from case_pack import DEFAULT_CASE_ID, get_case_pack
-from risk_engine import FieldScenario
+from risk_engine import FieldScenario, assess
 from storage import save_assessment_run
 
 
@@ -165,6 +165,7 @@ def activate_case(case_id: str) -> None:
             "current_preset",
             "current_modified_fields",
             "current_case_id",
+            "current_handoff_field",
             "storage_error",
             "risk_preset",
         ):
@@ -266,6 +267,116 @@ def save_current_state(
     st.session_state.current_inputs = inputs_to_save
     st.session_state.current_result = result
     st.session_state.current_modified_fields = tuple(modified_fields)
+
+
+def _clean_optional_float(value: object) -> float | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none", "null"}:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _clean_optional_str(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none", "null"}:
+        return None
+    return text
+
+
+def _clean_standing_water(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    text = (_clean_optional_str(value) or "unknown").lower()
+    if text in {"yes", "true", "1", "是", "有"}:
+        return True
+    if text in {"no", "false", "0", "否", "无"}:
+        return False
+    return None
+
+
+def load_field_record_into_risk_page(record: dict[str, object]) -> None:
+    """Seed risk/intervention page session state from a batch row for Round-2 backfill."""
+    target_case_id = _clean_optional_str(record.get("case_id")) or st.session_state.get(
+        "_active_case_id",
+        DEFAULT_CASE_ID,
+    )
+    if st.session_state.get("_active_case_id") != target_case_id:
+        activate_case(target_case_id)
+        st.session_state["_pending_case_id"] = target_case_id
+
+    pack_cfg = get_case_pack(target_case_id).config
+    allowed_stages = set(pack_cfg["stages"])
+    allowed_diseases = set(pack_cfg["diseases"])
+    allowed_cultivars = set(pack_cfg["cultivars"])
+
+    crop_stage = _clean_optional_str(record.get("crop_stage"))
+    if crop_stage not in allowed_stages:
+        crop_stage = None
+    target_disease = _clean_optional_str(record.get("target_disease"))
+    if target_disease not in allowed_diseases:
+        target_disease = None
+    cultivar_name = _clean_optional_str(record.get("cultivar_name")) or "unknown"
+    if cultivar_name not in allowed_cultivars:
+        cultivar_name = "unknown"
+
+    inputs: dict[str, object] = {
+        "crop_stage": crop_stage,
+        "flood_days": _clean_optional_float(record.get("flood_days")),
+        "waterlog_days": _clean_optional_float(record.get("waterlog_days")),
+        "drainage_delay_hours": _clean_optional_float(
+            record.get("drainage_delay_hours")
+        ),
+        "standing_water": _clean_standing_water(record.get("standing_water")),
+        "target_disease": target_disease,
+        "symptom_status": _clean_optional_str(record.get("symptom_status")),
+        "diagnosis_status": (
+            _clean_optional_str(record.get("diagnosis_status")) or "not_assessed"
+        ),
+        "pre_flood_baseline": (
+            _clean_optional_str(record.get("pre_flood_baseline")) or "unknown"
+        ),
+        "cultivar_name": cultivar_name,
+        "disease_pressure": (
+            _clean_optional_str(record.get("disease_pressure")) or "unknown"
+        ),
+        "temperature_c": _clean_optional_float(record.get("temperature_c")),
+        "humidity_pct": _clean_optional_float(record.get("humidity_pct")),
+        "wind_speed_ms": _clean_optional_float(record.get("wind_speed_ms")),
+        "lwd_proxy_wet_hours": _clean_optional_float(
+            record.get("lwd_proxy_wet_hours")
+        ),
+        "sar_continuous_flood_days": _clean_optional_float(
+            record.get("sar_continuous_flood_days")
+        ),
+    }
+
+    # Clear cached widget keys for "自定义" so 2_risk.py re-reads current_inputs cleanly
+    for key in [k for k in list(st.session_state) if str(k).endswith("::自定义")]:
+        st.session_state.pop(key, None)
+    st.session_state["risk_preset"] = "自定义"
+    st.session_state["enable_coupled::自定义"] = bool(
+        inputs["lwd_proxy_wet_hours"] is not None
+        or inputs["sar_continuous_flood_days"] is not None
+    )
+
+    scenario = scenario_from_inputs(inputs, case_id=target_case_id)
+    result = assess(scenario)
+    save_current_state("自定义", inputs, result, [])
+    st.session_state["current_handoff_field"] = {
+        "field_id": _clean_optional_str(record.get("field_id")) or "未命名地块",
+        "county": _clean_optional_str(record.get("county")) or "",
+        "village": _clean_optional_str(record.get("village")) or "",
+        "observation_date": _clean_optional_str(record.get("observation_date")) or "",
+        "evidence_level": _clean_optional_str(record.get("evidence_level")) or "",
+        "notes": _clean_optional_str(record.get("notes")) or "",
+    }
 
 
 def current_source_label() -> str:

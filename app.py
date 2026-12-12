@@ -33,6 +33,9 @@ st.sidebar.markdown(
 )
 
 case_ids = available_case_ids()
+pending_case_id = st.session_state.pop("_pending_case_id", None)
+if pending_case_id in case_ids:
+    st.session_state["selected_case_id"] = pending_case_id
 default_index = case_ids.index(DEFAULT_CASE_ID) if DEFAULT_CASE_ID in case_ids else 0
 if len(case_ids) > 1:
     selected_case_id = st.sidebar.selectbox(

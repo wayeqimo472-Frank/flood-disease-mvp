@@ -49,7 +49,26 @@ is_custom = preset_name == "自定义"
 input_defaults = CUSTOM_SCENARIO if is_custom else SCENARIO_PRESETS[preset_name]
 
 if is_custom:
-    st.info("自定义情景：未填写的数值按数据缺失处理，不套用任何预设值。")
+    handoff = st.session_state.get("current_handoff_field")
+    if handoff:
+        loc_text = " ".join(
+            part for part in (handoff.get("county"), handoff.get("village")) if part
+        )
+        meta_parts = [f"地块：{handoff['field_id']}"]
+        if loc_text:
+            meta_parts.append(loc_text)
+        if handoff.get("observation_date"):
+            meta_parts.append(f"观测日 {handoff['observation_date']}")
+        if handoff.get("evidence_level"):
+            meta_parts.append(f"来源 {handoff['evidence_level']}")
+        st.success(
+            f"已从田块数据管理带入（{' · '.join(meta_parts)}）。"
+            "可直接补填现场症状、作业风速或诊断状态，刷新四段干预窗口与抗抖动自检。"
+        )
+        if handoff.get("notes"):
+            st.caption(f"原记录备注：{handoff['notes']}")
+    else:
+        st.info("自定义情景：未填写的数值按数据缺失处理，不套用任何预设值。")
 else:
     st.info(f"当前载入“{preset_name}”情景假设值，非田间实测。")
 st.caption("数字输入修改后需按 Enter 或移出输入框才会应用；应用前结果仍对应上一次已提交数据。")
@@ -257,10 +276,15 @@ with input_3:
         key=wind_key,
         placeholder="缺失",
     )
+    coupled_key = f"enable_coupled::{preset_name}"
+    if coupled_key not in st.session_state:
+        st.session_state[coupled_key] = bool(
+            _saved_value("lwd_proxy_wet_hours", None) is not None
+            or _saved_value("sar_continuous_flood_days", None) is not None
+        )
     enable_coupled = st.checkbox(
         "启用遥感与微气象代理耦合（可选）",
-        value=False,
-        key=f"enable_coupled::{preset_name}",
+        key=coupled_key,
     )
     if enable_coupled:
         lwd_key = f"lwd_proxy_wet_hours::{preset_name}"
